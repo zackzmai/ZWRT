@@ -1,0 +1,114 @@
+name: Build ZWRT F7005MV3
+
+on:
+  push:
+    branches: [build/f7005mv3]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zwrt-f7005mv3
+  cancel-in-progress: false
+
+jobs:
+  firmware:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+    env:
+      SOURCE_SHA: 770b9f0ccf82e83901a3110f8c9611e4d631b44c
+      PROFILE: zte_f7005mv3
+    steps:
+      - name: Check out pinned source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+
+      - name: Prepare disposable runner
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          # Only remove unused SDKs from this ephemeral hosted runner.
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h .
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 clang cmake cpio curl device-tree-compiler file flex gawk gettext \
+            gcc-multilib g++-multilib git gperf help2man intltool \
+            libelf-dev libglib2.0-dev libgmp-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev \
+            lld llvm ninja-build patch pkgconf python3 python3-pip python3-ply python3-docutils \
+            python3-pyelftools re2c rsync scons squashfs-tools subversion swig texinfo \
+            time unzip wget xmlto xsltproc xxd xz-utils zlib1g-dev zstd
+
+      - name: Configure one board with an initramfs image
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          profile_config="CONFIG_TARGET_zte_zx279133_DEVICE_${PROFILE}=y"
+          printf '%s\n' CONFIG_TARGET_zte=y CONFIG_TARGET_zte_zx279133=y "$profile_config" \
+            CONFIG_TARGET_ROOTFS_INITRAMFS=y CONFIG_TARGET_ROOTFS_SQUASHFS=y > .config
+          make defconfig
+          test "$(grep -E '^CONFIG_TARGET_.*_DEVICE_.*=y$' .config)" = "$profile_config"
+          grep -Fx CONFIG_TARGET_ROOTFS_INITRAMFS=y .config
+          grep -Fx CONFIG_TARGET_ROOTFS_SQUASHFS=y .config
+
+      - name: Build firmware
+        run: |
+          make download -j "$(nproc)"
+          make -j "$(nproc)" || make -j1 V=s
+
+      - name: Check board, FIT configurations, upgrade archive, and PON packages
+        run: |
+          dir=bin/targets/zte/zx279133
+          shopt -s nullglob
+          ram=("$dir"/*-"$PROFILE"-initramfs.itb)
+          flash=("$dir"/*-"$PROFILE"-squashfs-sysupgrade.bin)
+          manifest=("$dir"/*-"$PROFILE"*.manifest)
+          test "${#ram[@]}" -eq 1
+          test "${#flash[@]}" -eq 1
+          test "${#manifest[@]}" -eq 1
+          test -s "${ram[0]}"
+          test -s "${flash[0]}"
+          fdtget -l "${ram[0]}" /configurations | grep -Fx config-1
+          fdtget "${ram[0]}" /configurations/config-1 kernel
+          staging_dir/host/bin/fwtool -q -i "$RUNNER_TEMP/metadata.json" "${flash[0]}"
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert "zte,f7005mv3" in d["supported_devices"], d' "$RUNNER_TEMP/metadata.json"
+          tar -tf "${flash[0]}" > "$RUNNER_TEMP/upgrade.members"
+          for member in CONTROL kernel root; do
+            grep -Fx "sysupgrade-$PROFILE/$member" "$RUNNER_TEMP/upgrade.members"
+          done
+          tar -xOf "${flash[0]}" "sysupgrade-$PROFILE/kernel" > "$RUNNER_TEMP/flash-kernel.itb"
+          fdtget -l "$RUNNER_TEMP/flash-kernel.itb" /configurations | grep -Fx config-1
+          test "$(stat -c %s "$RUNNER_TEMP/flash-kernel.itb")" -le 16777216
+          tar -xOf "${flash[0]}" "sysupgrade-$PROFILE/root" > "$RUNNER_TEMP/root.squashfs"
+          unsquashfs -s "$RUNNER_TEMP/root.squashfs"
+          test "$(stat -c %s "${flash[0]}")" -le 125829120
+          for pkg in luci-app-zte-pon zte-pon-tools; do
+            grep -E "^${pkg}[[:space:]]" "${manifest[0]}"
+          done
+          mkdir output
+          cp "${ram[0]}" "${flash[0]}" "${manifest[0]}" output/
+          cp "$RUNNER_TEMP/metadata.json" output/image-metadata.json
+          ./scripts/diffconfig.sh > output/build.config
+          printf '%s\n' "$SOURCE_SHA" > output/source-commit.txt
+          (cd output && sha256sum ./*.itb ./*.bin > SHA256SUMS && sha256sum -c SHA256SUMS)
+          {
+            printf 'Source: `%s`\n\n' "$SOURCE_SHA"
+            printf -- '- BootWeb flash: `%s`\n' "${flash[0]##*/}"
+            printf -- '- RAM / TFTP: `%s`\n' "${ram[0]##*/}"
+            printf '\nVerified image metadata, FIT layout, NAND kernel size and PON packages in CI. No hardware test.\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload firmware and SHA-256
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: zwrt-f7005mv3-770b9f0
+          path: output/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
